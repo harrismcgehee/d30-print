@@ -1,0 +1,249 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Phomemo D30 Bounded 0x1f 11 Test</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        margin: 16px;
+        line-height: 1.4;
+      }
+      .row {
+        margin-bottom: 12px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+      }
+      input, button {
+        font-size: 16px;
+        padding: 8px 12px;
+      }
+      input[type="number"] {
+        width: 90px;
+      }
+      canvas {
+        border: 1px solid #333;
+        image-rendering: pixelated;
+        display: block;
+        margin-top: 8px;
+      }
+      pre {
+        background: #f4f4f4;
+        padding: 10px;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <button id="connectBtn" type="button">1. Connect D30</button>
+      <input id="itemInput" type="text" value="Tomato Sauce" placeholder="Item name" />
+      <label>
+        Rows:
+        <input id="rowsInput" type="number" value="24" min="8" max="320" step="8" />
+      </label>
+      <button id="printBtn" type="button" disabled>2. Send Bounded Print</button>
+    </div>
+
+    <div>
+      <div>Label Preview (320×96):</div>
+      <canvas id="previewCanvas" width="320" height="96"></canvas>
+    </div>
+
+    <pre id="status">Standalone test page — your existing working setup is untouched. Waiting to connect...</pre>
+
+    <script>
+      const SERVICE_UUID = "0000ff00-0000-1000-8000-00805f9b34fb";
+      const WRITE_CHAR_UUID = "0000ff02-0000-1000-8000-00805f9b34fb";
+
+      const CANVAS_W = 320;
+      const CANVAS_H = 96;
+
+      const connectBtn = document.getElementById("connectBtn");
+      const printBtn = document.getElementById("printBtn");
+      const itemInput = document.getElementById("itemInput");
+      const rowsInput = document.getElementById("rowsInput");
+      const previewCanvas = document.getElementById("previewCanvas");
+      const statusEl = document.getElementById("status");
+
+      let writeChar = null;
+
+      function formatMonthDay(d = new Date()) {
+        const mm = String(d.getMonth() + 1).padStart(2, "0");
+        const dd = String(d.getDate()).padStart(2, "0");
+        return `${mm}/${dd}`;
+      }
+
+      function fitFontSize(ctx, text, maxW, maxH, minSize = 12, maxSize = 84) {
+        let lo = minSize;
+        let hi = maxSize;
+        let best = minSize;
+
+        while (lo <= hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          ctx.font = `bold ${mid}px sans-serif`;
+          const metrics = ctx.measureText(text);
+          const textW = metrics.width;
+          const textH =
+            (metrics.actualBoundingBoxAscent || mid * 0.75) +
+            (metrics.actualBoundingBoxDescent || mid * 0.25);
+
+          if (textW <= maxW && textH <= maxH) {
+            best = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        return best;
+      }
+
+      function renderLabelCanvas(itemText, dateStr = formatMonthDay()) {
+        const ctx = previewCanvas.getContext("2d", { willReadFrequently: true });
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+        const pad = 6;
+        const dateBoxW = 88;
+        const dividerX = CANVAS_W - dateBoxW;
+
+        const dateFontSize = fitFontSize(ctx, dateStr, dateBoxW - pad * 2, CANVAS_H - pad * 2, 14, 56);
+        ctx.font = `bold ${dateFontSize}px sans-serif`;
+        ctx.fillStyle = "#000000";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(dateStr, dividerX + dateBoxW / 2, CANVAS_H / 2 + 1);
+
+        ctx.fillRect(dividerX, 8, 2, CANVAS_H - 16);
+
+        const cleanItem = (itemText || "LABEL").trim().toUpperCase();
+        const itemFontSize = fitFontSize(ctx, cleanItem, dividerX - pad * 2, CANVAS_H - pad * 2, 14, 80);
+        ctx.font = `bold ${itemFontSize}px sans-serif`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(cleanItem, pad, CANVAS_H / 2 + 1);
+
+        return ctx.getImageData(0, 0, CANVAS_W, CANVAS_H);
+      }
+
+      // Builds a bounded 0x1f 11 raster packet from the canvas
+      function buildBounded0x1f11Packet(imageData, rowLimit) {
+        const { data, width, height } = imageData; // width=320, height=96
+        const clampedRows = Math.max(8, Math.min(width, Number(rowLimit) || 24));
+
+        // 96px print head -> 12 bytes wide per row
+        const widthBytes = height / 8; // 12
+        const rasterBytes = new Uint8Array(widthBytes * clampedRows);
+
+        const isDark = (x, y) => {
+          const idx = (y * width + x) * 4;
+          const a = data[idx + 3];
+          if (a < 128) return false;
+          const lum = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          return lum < 140;
+        };
+
+        for (let ry = 0; ry < clampedRows; ry++) {
+          for (let bx = 0; bx < widthBytes; bx++) {
+            let byteVal = 0;
+            for (let bit = 0; bit < 8; bit++) {
+              const rx = bx * 8 + bit;
+              const sx = ry;
+              const sy = height - 1 - rx;
+              if (sx < width && sy >= 0 && sy < height && isDark(sx, sy)) {
+                byteVal |= 1 << (7 - bit);
+              }
+            }
+            rasterBytes[ry * widthBytes + bx] = byteVal;
+          }
+        }
+
+        const initCmd = new Uint8Array([0x1f, 0x11, 0x02, 0x04]);
+        const blockHeader = new Uint8Array([
+          0x1f, 0x11, 0x24,
+          widthBytes & 0xff, (widthBytes >> 8) & 0xff,
+          clampedRows & 0xff, (clampedRows >> 8) & 0xff
+        ]);
+        const endFeedCmd = new Uint8Array([0x1f, 0x11, 0x08, 0x01, 0x00]);
+
+        const packet = new Uint8Array(
+          initCmd.length + blockHeader.length + rasterBytes.length + endFeedCmd.length
+        );
+        let offset = 0;
+        packet.set(initCmd, offset); offset += initCmd.length;
+        packet.set(blockHeader, offset); offset += blockHeader.length;
+        packet.set(rasterBytes, offset); offset += rasterBytes.length;
+        packet.set(endFeedCmd, offset);
+
+        return { packet, clampedRows };
+      }
+
+      async function writeChunked(characteristic, payload, chunkSize = 64) {
+        for (let offset = 0; offset < payload.length; offset += chunkSize) {
+          const slice = payload.slice(offset, offset + chunkSize);
+          if (characteristic.properties.writeWithoutResponse) {
+            await characteristic.writeValueWithoutResponse(slice);
+          } else {
+            await characteristic.writeValue(slice);
+          }
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      }
+
+      itemInput.addEventListener("input", () => {
+        renderLabelCanvas(itemInput.value);
+      });
+      renderLabelCanvas(itemInput.value);
+
+      connectBtn.addEventListener("click", async () => {
+        if (!navigator.bluetooth) {
+          statusEl.textContent = "navigator.bluetooth is unavailable.";
+          return;
+        }
+        try {
+          statusEl.textContent = "Opening Bluetooth picker...";
+          const device = await navigator.bluetooth.requestDevice({
+            acceptAllDevices: true,
+            optionalServices: [SERVICE_UUID]
+          });
+
+          device.addEventListener("gattserverdisconnected", () => {
+            writeChar = null;
+            printBtn.disabled = true;
+            statusEl.textContent += "\nDisconnected from D30.";
+          });
+
+          statusEl.textContent = `Connecting to ${device.name || "D30"}...`;
+          const server = await device.gatt.connect();
+          const service = await server.getPrimaryService(SERVICE_UUID);
+          writeChar = await service.getCharacteristic(WRITE_CHAR_UUID);
+          printBtn.disabled = false;
+          statusEl.textContent = `Connected to ${device.name || device.id}. Ready for bounded test.`;
+        } catch (err) {
+          statusEl.textContent = `Connect error: ${err.name} - ${err.message}`;
+        }
+      });
+
+      printBtn.addEventListener("click", async () => {
+        if (!writeChar) {
+          statusEl.textContent = "Not connected to D30 first.";
+          return;
+        }
+        try {
+          printBtn.disabled = true;
+          const imgData = renderLabelCanvas(itemInput.value);
+          const { packet, clampedRows } = buildBounded0x1f11Packet(imgData, rowsInput.value);
+          statusEl.textContent = `Sending ${packet.length} bytes (${clampedRows} rows) for "${itemInput.value.trim() || "LABEL"}"...`;
+          await writeChunked(writeChar, packet);
+          statusEl.textContent = `Sent ${packet.length} bytes (${clampedRows} rows) at ${new Date().toLocaleTimeString()}.`;
+        } catch (err) {
+          statusEl.textContent = `Print error: ${err.name} - ${err.message}`;
+        } finally {
+          if (writeChar) printBtn.disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>

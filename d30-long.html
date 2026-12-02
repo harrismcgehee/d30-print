@@ -52,7 +52,7 @@
       const ITEM_FONT_PX = 78;       // Matches full-height "TOFU" sizing
       const DATE_FONT_PX = 36;
       const MIN_CANVAS_W = 160;
-      const MAX_CANVAS_W = 1200;     // High ceiling so long item names aren't clipped
+      const MAX_CANVAS_W = 1400;     // Room for long items + extra tail margin
 
       const connectBtn = document.getElementById("connectBtn");
       const printBtn = document.getElementById("printBtn");
@@ -69,30 +69,31 @@
         return `${mm}/${dd}`;
       }
 
-      // Renders [ FULL-HEIGHT ITEM | MM/DD ] with dynamic width so long items stay tall
+      // Renders [ FULL-HEIGHT ITEM | MM/DD + trailing "M"-width margin ]
       function renderLabelCanvas(itemText, dateStr = formatMonthDay()) {
         const ctx = previewCanvas.getContext("2d", { willReadFrequently: true });
         const cleanItem = (itemText || "LABEL").trim().toUpperCase();
         const pad = 8;
         const dividerGap = 14;
 
-        // Measure date width first
+        // Measure date width
         ctx.font = `bold ${DATE_FONT_PX}px sans-serif`;
         const dateTextW = Math.ceil(ctx.measureText(dateStr).width);
         const dateSectionW = dateTextW + pad * 2;
 
-        // Measure item width at fixed tall "TOFU" font height
+        // Measure item width and an extra trailing "M" width after the date
         ctx.font = `bold ${ITEM_FONT_PX}px sans-serif`;
         const itemTextW = Math.ceil(ctx.measureText(cleanItem).width);
+        const tailMarginW = Math.ceil(ctx.measureText("M").width);
 
-        const desiredW = pad + itemTextW + dividerGap + dateSectionW;
+        const desiredW = pad + itemTextW + dividerGap + dateSectionW + tailMarginW;
         const canvasW = Math.max(MIN_CANVAS_W, Math.min(MAX_CANVAS_W, desiredW));
 
         previewCanvas.width = canvasW;
         previewCanvas.height = PRINT_HEAD_HEIGHT;
-        previewLabel.textContent = `Label Preview (${canvasW}×${PRINT_HEAD_HEIGHT}):`;
+        previewLabel.textContent = `Label Preview (${canvasW}×${PRINT_HEAD_HEIGHT}, +1M tail):`;
 
-        // White background
+        // White background (includes the extra tailMarginW space on the right)
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, canvasW, PRINT_HEAD_HEIGHT);
 
@@ -103,8 +104,8 @@
         ctx.textBaseline = "middle";
         ctx.fillText(cleanItem, pad, PRINT_HEAD_HEIGHT / 2 + 2);
 
-        // Divider line + right column date
-        const dateBoxStart = canvasW - dateSectionW;
+        // Divider line + right column date (leaving tailMarginW blank at the far right)
+        const dateBoxStart = canvasW - tailMarginW - dateSectionW;
         const dividerX = dateBoxStart - Math.floor(dividerGap / 2);
         ctx.fillRect(dividerX, 8, 2, PRINT_HEAD_HEIGHT - 16);
 
@@ -133,7 +134,7 @@
         };
 
         const rotW = height; // 96 px -> 12 bytes/row
-        const rotH = width;  // Dynamic label length in rows
+        const rotH = width;  // Dynamic label length in rows (includes extra tail)
         const widthBytes = rotW / 8; // 12
 
         const rasterBytes = new Uint8Array(widthBytes * rotH);

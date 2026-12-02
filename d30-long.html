@@ -1,0 +1,241 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Phomemo D30 Web Bluetooth Printer</title>
+    <style>
+      body {
+        font-family: sans-serif;
+        margin: 16px;
+        line-height: 1.4;
+      }
+      .row {
+        margin-bottom: 12px;
+      }
+      input, button {
+        font-size: 16px;
+        padding: 8px 12px;
+      }
+      canvas {
+        border: 1px solid #333;
+        image-rendering: pixelated;
+        display: block;
+        margin-top: 8px;
+        max-width: 100%;
+      }
+      pre {
+        background: #f4f4f4;
+        padding: 10px;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="row">
+      <button id="connectBtn" type="button">1. Connect D30</button>
+      <input id="itemInput" type="text" value="Tomato Sauce" placeholder="Item name" />
+      <button id="printBtn" type="button" disabled>2. Print Label</button>
+    </div>
+
+    <div>
+      <div id="previewLabel">Label Preview:</div>
+      <canvas id="previewCanvas" width="320" height="96"></canvas>
+    </div>
+
+    <pre id="status">Waiting to connect...</pre>
+
+    <script>
+      const SERVICE_UUID = "0000ff00-0000-1000-8000-00805f9b34fb";
+      const WRITE_CHAR_UUID = "0000ff02-0000-1000-8000-00805f9b34fb";
+
+      const PRINT_HEAD_HEIGHT = 96; // 96 thermal dots = 12 bytes/row
+      const ITEM_FONT_PX = 78;       // Matches full-height "TOFU" sizing
+      const DATE_FONT_PX = 36;
+      const MIN_CANVAS_W = 160;
+      const MAX_CANVAS_W = 1200;     // High ceiling so long item names aren't clipped
+
+      const connectBtn = document.getElementById("connectBtn");
+      const printBtn = document.getElementById("printBtn");
+      const itemInput = document.getElementById("itemInput");
+      const previewCanvas = document.getElementById("previewCanvas");
+      const previewLabel = document.getElementById("previewLabel");
+      const statusEl = document.getElementById("status");
+
+      let writeChar = null;
+
+      function formatMonthDay(d = new Date()) {
+        const mm = String(d.getMonth() + 1).padStart(2, "0");
+        const dd = String(d.getDate()).padStart(2, "0");
+        return `${mm}/${dd}`;
+      }
+
+      // Renders [ FULL-HEIGHT ITEM | MM/DD ] with dynamic width so long items stay tall
+      function renderLabelCanvas(itemText, dateStr = formatMonthDay()) {
+        const ctx = previewCanvas.getContext("2d", { willReadFrequently: true });
+        const cleanItem = (itemText || "LABEL").trim().toUpperCase();
+        const pad = 8;
+        const dividerGap = 14;
+
+        // Measure date width first
+        ctx.font = `bold ${DATE_FONT_PX}px sans-serif`;
+        const dateTextW = Math.ceil(ctx.measureText(dateStr).width);
+        const dateSectionW = dateTextW + pad * 2;
+
+        // Measure item width at fixed tall "TOFU" font height
+        ctx.font = `bold ${ITEM_FONT_PX}px sans-serif`;
+        const itemTextW = Math.ceil(ctx.measureText(cleanItem).width);
+
+        const desiredW = pad + itemTextW + dividerGap + dateSectionW;
+        const canvasW = Math.max(MIN_CANVAS_W, Math.min(MAX_CANVAS_W, desiredW));
+
+        previewCanvas.width = canvasW;
+        previewCanvas.height = PRINT_HEAD_HEIGHT;
+        previewLabel.textContent = `Label Preview (${canvasW}×${PRINT_HEAD_HEIGHT}):`;
+
+        // White background
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvasW, PRINT_HEAD_HEIGHT);
+
+        // Left area: full-height item text
+        ctx.font = `bold ${ITEM_FONT_PX}px sans-serif`;
+        ctx.fillStyle = "#000000";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(cleanItem, pad, PRINT_HEAD_HEIGHT / 2 + 2);
+
+        // Divider line + right column date
+        const dateBoxStart = canvasW - dateSectionW;
+        const dividerX = dateBoxStart - Math.floor(dividerGap / 2);
+        ctx.fillRect(dividerX, 8, 2, PRINT_HEAD_HEIGHT - 16);
+
+        ctx.font = `bold ${DATE_FONT_PX}px sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(dateStr, dateBoxStart + dateSectionW / 2, PRINT_HEAD_HEIGHT / 2 + 1);
+
+        return ctx.getImageData(0, 0, canvasW, PRINT_HEAD_HEIGHT);
+      }
+
+      // Rotates dynamic-width x 96 image 90° clockwise into 96px-wide thermal rows
+      // and builds GS v 0 raster packet (12 bytes wide x dynamic width rows)
+      function buildRasterPacket(imageData) {
+        const { data, width, height } = imageData; // width=dynamic, height=96
+
+        const isDark = (x, y) => {
+          const idx = (y * width + x) * 4;
+          const r = data[idx];
+          const g = data[idx + 1];
+          const b = data[idx + 2];
+          const a = data[idx + 3];
+          if (a < 128) return false;
+          const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+          return lum < 140;
+        };
+
+        const rotW = height; // 96 px -> 12 bytes/row
+        const rotH = width;  // Dynamic label length in rows
+        const widthBytes = rotW / 8; // 12
+
+        const rasterBytes = new Uint8Array(widthBytes * rotH);
+
+        for (let ry = 0; ry < rotH; ry++) {
+          for (let bx = 0; bx < widthBytes; bx++) {
+            let byteVal = 0;
+            for (let bit = 0; bit < 8; bit++) {
+              const rx = bx * 8 + bit;
+              const sx = ry;
+              const sy = height - 1 - rx;
+              if (sx < width && sy >= 0 && sy < height && isDark(sx, sy)) {
+                byteVal |= 1 << (7 - bit);
+              }
+            }
+            rasterBytes[ry * widthBytes + bx] = byteVal;
+          }
+        }
+
+        const header = new Uint8Array([
+          0x1b, 0x40, // ESC @ initialize
+          0x1d, 0x76, 0x30, 0x00, // GS v 0 normal raster mode
+          widthBytes & 0xff, (widthBytes >> 8) & 0xff, // xL, xH
+          rotH & 0xff, (rotH >> 8) & 0xff // yL, yH (dynamic row count)
+        ]);
+
+        const footer = new Uint8Array([
+          0x1b, 0x64, 0x03, // ESC d 3: feed 3 lines past print head
+          0x0a
+        ]);
+
+        const packet = new Uint8Array(header.length + rasterBytes.length + footer.length);
+        packet.set(header, 0);
+        packet.set(rasterBytes, header.length);
+        packet.set(footer, header.length + rasterBytes.length);
+        return packet;
+      }
+
+      async function writeChunked(characteristic, payload, chunkSize = 120) {
+        for (let offset = 0; offset < payload.length; offset += chunkSize) {
+          const slice = payload.slice(offset, offset + chunkSize);
+          if (characteristic.properties.writeWithoutResponse) {
+            await characteristic.writeValueWithoutResponse(slice);
+          } else {
+            await characteristic.writeValue(slice);
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+      }
+
+      itemInput.addEventListener("input", () => {
+        renderLabelCanvas(itemInput.value);
+      });
+      renderLabelCanvas(itemInput.value);
+
+      connectBtn.addEventListener("click", async () => {
+        if (!navigator.bluetooth) {
+          statusEl.textContent = "navigator.bluetooth is unavailable.";
+          return;
+        }
+        try {
+          statusEl.textContent = "Opening Bluetooth picker...";
+          const device = await navigator.bluetooth.requestDevice({
+            acceptAllDevices: true,
+            optionalServices: [SERVICE_UUID]
+          });
+
+          device.addEventListener("gattserverdisconnected", () => {
+            writeChar = null;
+            printBtn.disabled = true;
+            statusEl.textContent += "\nDisconnected from D30.";
+          });
+
+          statusEl.textContent = `Connecting to ${device.name || "D30"}...`;
+          const server = await device.gatt.connect();
+          const service = await server.getPrimaryService(SERVICE_UUID);
+          writeChar = await service.getCharacteristic(WRITE_CHAR_UUID);
+          printBtn.disabled = false;
+          statusEl.textContent = `Connected to ${device.name || device.id}. Ready to print!`;
+        } catch (err) {
+          statusEl.textContent = `Connect error: ${err.name} - ${err.message}`;
+        }
+      });
+
+      printBtn.addEventListener("click", async () => {
+        if (!writeChar) {
+          statusEl.textContent = "Not connected to D30.";
+          return;
+        }
+        try {
+          printBtn.disabled = true;
+          const imgData = renderLabelCanvas(itemInput.value);
+          const packet = buildRasterPacket(imgData);
+          statusEl.textContent = `Sending ${packet.length} bytes (${imgData.width} rows) for "${itemInput.value.trim() || "LABEL"}"...`;
+          await writeChunked(writeChar, packet);
+          statusEl.textContent = `Sent ${packet.length} bytes (${imgData.width} rows) at ${new Date().toLocaleTimeString()}.`;
+        } catch (err) {
+          statusEl.textContent = `Print error: ${err.name} - ${err.message}`;
+        } finally {
+          if (writeChar) printBtn.disabled = false;
+        }
+      });
+    </script>
+  </body>
+</html>
